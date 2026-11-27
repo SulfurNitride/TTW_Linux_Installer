@@ -143,17 +143,13 @@ impl AssetProcessor {
         Ok(())
     }
 
-    /// Get source data, either from SQLite cache, BSA, or directory
+    /// Get source data from a BSA or directory
     fn get_source_data(&self, asset: &Asset) -> Result<Vec<u8>> {
         if self.resolver.is_bsa_location(asset.source_loc) {
             let bsa_path = self.resolver.get_bsa_path(asset.source_loc)?;
 
-            // First, check the SQLite cache
-            if let Some(data) = self.bsa_cache.get(&bsa_path, &asset.source_path)? {
-                return Ok(data);
-            }
-
-            // Not in cache - extract directly (fallback, slower path)
+            // Normally BSA-sourced assets are processed straight from the
+            // memory-mapped archive; this is only a fallback.
             let mut handler = self
                 .bsa_handler
                 .lock()
