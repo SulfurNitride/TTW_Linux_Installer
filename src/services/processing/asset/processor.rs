@@ -5,6 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tracing::{info, warn};
 
 use super::stats::{OpType, ProcessingStats};
@@ -245,8 +246,71 @@ impl AssetProcessor {
         self.write_to_target(asset, data)
     }
 
-    /// Process assets with sequential BSA pipeline and progress callback for GUI.
-    /// Same algorithm as `process_assets_streaming` but with GUI progress callbacks.
+    /// Order source BSAs so output archives complete as early as possible.
+    ///
+    /// Sources are visited largest first, but whenever a source feeds an output
+    /// archive, that archive's other sources are processed immediately after
+    /// it. Small sources that complete a large output therefore no longer wait
+    /// until the very end of the run.
+    fn plan_source_order(
+        bsa_assets: &HashMap<PathBuf, Vec<&Asset>>,
+        is_target: impl Fn(i32) -> bool,
+    ) -> Vec<PathBuf> {
+        let size_of: HashMap<&PathBuf, u64> = bsa_assets
+            .keys()
+            .map(|p| (p, fs::metadata(p).map(|m| m.len()).unwrap_or(0)))
+            .collect();
+        let by_size = |paths: &mut Vec<&PathBuf>| {
+            paths.sort_by(|a, b| size_of[b].cmp(&size_of[a]).then_with(|| a.cmp(b)))
+        };
+
+        let mut targets_of: HashMap<&PathBuf, Vec<i32>> = HashMap::new();
+        let mut sources_of: HashMap<i32, Vec<&PathBuf>> = HashMap::new();
+        for (path, assets) in bsa_assets {
+            let mut targets: Vec<i32> = assets
+                .iter()
+                .map(|a| a.target_loc)
+                .filter(|t| is_target(*t))
+                .collect();
+            targets.sort_unstable();
+            targets.dedup();
+            for t in &targets {
+                sources_of.entry(*t).or_default().push(path);
+            }
+            targets_of.insert(path, targets);
+        }
+        for sources in sources_of.values_mut() {
+            by_size(sources);
+        }
+
+        let mut roots: Vec<&PathBuf> = bsa_assets.keys().collect();
+        by_size(&mut roots);
+
+        let mut order = Vec::with_capacity(roots.len());
+        let mut seen = std::collections::HashSet::new();
+        let mut stack: Vec<&PathBuf> = Vec::new();
+        for root in roots {
+            stack.push(root);
+            while let Some(path) = stack.pop() {
+                if !seen.insert(path) {
+                    continue;
+                }
+                order.push(path.clone());
+                // Push in reverse so the largest sibling source is visited next.
+                for target in targets_of[path].iter().rev() {
+                    for sibling in sources_of[target].iter().rev() {
+                        if !seen.contains(sibling) {
+                            stack.push(sibling);
+                        }
+                    }
+                }
+            }
+        }
+        order
+    }
+
+    /// Process all assets, building each output BSA on a background thread as
+    /// soon as every asset destined for it has been processed.
     pub fn process_assets_streaming_with_callback<F>(
         &self,
         assets: &[Asset],
@@ -255,346 +319,321 @@ impl AssetProcessor {
     where
         F: Fn(usize, usize, &str) + Send + Sync,
     {
-        use crossbeam_channel::bounded;
+        use crossbeam_channel::unbounded;
 
-        let callback = Arc::new(callback);
         info!("Using overlapped BSA pipeline with progress callback");
+        let total = assets.len();
 
-        // === Step 1: Group assets by source BSA and build readiness map ===
+        // === Step 1: group assets by source and count assets per output BSA ===
         let mut bsa_assets: HashMap<PathBuf, Vec<&Asset>> = HashMap::new();
         let mut dir_assets: Vec<&Asset> = Vec::new();
-        let mut expected_counts: HashMap<i32, AtomicUsize> = HashMap::new();
-
-        for asset in assets {
-            if self.resolver.is_bsa_location(asset.source_loc) {
-                if let Ok(bsa_path) = self.resolver.get_bsa_path(asset.source_loc) {
-                    bsa_assets.entry(bsa_path).or_default().push(asset);
-                }
-            } else {
-                dir_assets.push(asset);
-            }
-
+        let mut remaining: HashMap<i32, AtomicUsize> = HashMap::new();
+        let target_locations: std::collections::HashSet<i32> = {
             let writer = self
                 .bsa_writer
                 .lock()
                 .map_err(|_| anyhow::anyhow!("BSA writer lock poisoned"))?;
-            if writer.is_bsa_location(asset.target_loc) {
-                expected_counts
+            writer.bsa_location_indices().into_iter().collect()
+        };
+
+        for asset in assets {
+            if self.resolver.is_bsa_location(asset.source_loc) {
+                match self.resolver.get_bsa_path(asset.source_loc) {
+                    Ok(bsa_path) => bsa_assets.entry(bsa_path).or_default().push(asset),
+                    Err(_) => dir_assets.push(asset),
+                }
+            } else {
+                dir_assets.push(asset);
+            }
+            if target_locations.contains(&asset.target_loc) {
+                remaining
                     .entry(asset.target_loc)
                     .or_insert_with(|| AtomicUsize::new(0))
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
 
-        let expected: HashMap<i32, usize> = expected_counts
-            .iter()
-            .map(|(k, v)| (*k, v.load(Ordering::Relaxed)))
-            .collect();
-        let staged_counts: HashMap<i32, AtomicUsize> =
-            expected.keys().map(|k| (*k, AtomicUsize::new(0))).collect();
-        let staged_counts = Arc::new(staged_counts);
-
-        let mut bsa_entries: Vec<_> = bsa_assets.into_iter().collect();
-        bsa_entries.sort_by(|a, b| {
-            let size_a = fs::metadata(&a.0).map(|m| m.len()).unwrap_or(0);
-            let size_b = fs::metadata(&b.0).map(|m| m.len()).unwrap_or(0);
-            size_b.cmp(&size_a)
-        });
-
-        let total = assets.len();
-        let num_bsas = bsa_entries.len();
-        let processed = Arc::new(AtomicUsize::new(0));
-
-        callback(0, total, &format!("Processing {} BSAs...", num_bsas));
+        let source_order =
+            Self::plan_source_order(&bsa_assets, |loc| target_locations.contains(&loc));
+        let num_bsas = source_order.len();
 
         let success = AtomicUsize::new(0);
         let failed = AtomicUsize::new(0);
+        let processed = AtomicUsize::new(0);
         let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let bsa_build_success = Arc::new(AtomicUsize::new(0));
         let bsa_build_fail = Arc::new(AtomicUsize::new(0));
 
-        let (bsa_ready_tx, bsa_ready_rx) = bounded::<i32>(32);
-        let bsa_writer_clone = self.bsa_writer.clone();
-        let dest_dir = self.dest_dir.clone();
-        let bsa_build_success_ref = bsa_build_success.clone();
-        let bsa_build_fail_ref = bsa_build_fail.clone();
-
-        let bsa_builder_handle = std::thread::Builder::new()
-            .name("bsa-builder".into())
-            .spawn(move || {
-                for loc_idx in bsa_ready_rx {
-                    let mut writer = match bsa_writer_clone.lock() {
-                        Ok(writer) => writer,
-                        Err(_) => {
-                            warn!("BSA writer lock poisoned while building ready archive");
-                            bsa_build_fail_ref.fetch_add(1, Ordering::Relaxed);
+        // === Background builder: writes each output BSA once it is complete ===
+        let (bsa_ready_tx, bsa_ready_rx) = unbounded::<i32>();
+        let bsa_builder_handle = {
+            let bsa_writer = self.bsa_writer.clone();
+            let dest_dir = self.dest_dir.clone();
+            let ok = bsa_build_success.clone();
+            let fail = bsa_build_fail.clone();
+            std::thread::Builder::new()
+                .name("bsa-builder".into())
+                .spawn(move || {
+                    for loc_idx in bsa_ready_rx {
+                        let taken = match bsa_writer.lock() {
+                            Ok(mut writer) => writer.take_builder(loc_idx),
+                            Err(_) => {
+                                warn!("BSA writer lock poisoned while building ready archive");
+                                fail.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                        };
+                        let Some((bsa_name, builder)) = taken else {
                             continue;
-                        }
-                    };
-
-                    if let Some((bsa_name, builder)) = writer.take_builder(loc_idx) {
-                        let file_count = builder.file_count();
-                        let output_path = dest_dir.join(&bsa_name);
-                        drop(writer);
-
-                        tracing::info!("Building ready BSA: {} ({} files)", bsa_name, file_count);
-
-                        match builder.build(&output_path) {
-                            Ok(_) => {
-                                bsa_build_success_ref.fetch_add(1, Ordering::Relaxed);
-                                tracing::info!("Built ready BSA: {}", bsa_name);
+                        };
+                        let started = Instant::now();
+                        info!("Building ready BSA: {} ({} files)", bsa_name, builder.file_count());
+                        match builder.build(&dest_dir.join(&bsa_name)) {
+                            Ok(()) => {
+                                ok.fetch_add(1, Ordering::Relaxed);
+                                info!(
+                                    "Built ready BSA: {} in {:.1}s",
+                                    bsa_name,
+                                    started.elapsed().as_secs_f64()
+                                );
                             }
                             Err(e) => {
-                                warn!("BSA build failed: {} - {}", bsa_name, e);
-                                bsa_build_fail_ref.fetch_add(1, Ordering::Relaxed);
+                                warn!("BSA build failed: {} - {:#}", bsa_name, e);
+                                fail.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     }
-                }
-            })
-            .context("Failed to spawn BSA builder thread")?;
+                })
+                .context("Failed to spawn BSA builder thread")?
+        };
 
-        // === Step 2: Process BSAs sequentially, decompress+process in parallel ===
-        for (bsa_idx, (bsa_path, assets_for_bsa)) in bsa_entries.iter().enumerate() {
+        // Called exactly once per asset, whether it succeeded or failed, so a
+        // failed asset never holds its output archive back until the end.
+        let finish = |asset: &Asset, result: Result<()>, phase: &str| {
+            match result {
+                Ok(()) => {
+                    success.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    failed.fetch_add(1, Ordering::Relaxed);
+                    let error_msg = format!("{} (op={}): {:#}", asset.source_path, asset.op_type, e);
+                    warn!("Asset failed: {}", error_msg);
+                    push_limited_error(&errors, error_msg, 100);
+                }
+            }
+            if let Some(counter) = remaining.get(&asset.target_loc) {
+                if counter.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _ = bsa_ready_tx.send(asset.target_loc);
+                }
+            }
+            let current = processed.fetch_add(1, Ordering::Relaxed) + 1;
+            if current.is_multiple_of(100) || current <= 5 || current == total {
+                callback(current, total, phase);
+            }
+        };
+
+        // === Step 2: open every source BSA and queue all work in planned order ===
+        // Memory maps are cheap, so all archives are opened up front and their
+        // files go into one queue. Workers pull from it in order (par_bridge),
+        // which keeps every core busy across archive boundaries instead of
+        // idling at the end of each archive, while still finishing output
+        // archives roughly in the planned order.
+        use ba2::tes4::{
+            Archive as TesArchive, ArchiveOptions, File as TesFile, FileCompressionOptions,
+        };
+        use ba2::{ByteSlice, Reader as BsaReader};
+        use rayon::iter::ParallelBridge;
+
+        struct OpenSource {
+            phase: String,
+            archive: TesArchive<'static>,
+            options: FileCompressionOptions,
+        }
+        let mut opened: Vec<(OpenSource, &Vec<&Asset>)> = Vec::with_capacity(num_bsas);
+        for (bsa_idx, bsa_path) in source_order.iter().enumerate() {
+            let assets_for_bsa = &bsa_assets[bsa_path];
             let bsa_name = bsa_path
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| "unknown".to_string());
+            let phase = format!("BSA {}/{}: {}", bsa_idx + 1, num_bsas, bsa_name);
+            match TesArchive::read(bsa_path.as_path()) {
+                Ok((archive, options)) => {
+                    let options: ArchiveOptions = options;
+                    opened.push((
+                        OpenSource {
+                            phase,
+                            archive,
+                            options: FileCompressionOptions::from(&options),
+                        },
+                        assets_for_bsa,
+                    ));
+                }
+                Err(e) => {
+                    for asset in assets_for_bsa {
+                        finish(
+                            asset,
+                            Err(anyhow::anyhow!("failed to open {}: {}", bsa_name, e)),
+                            &phase,
+                        );
+                    }
+                }
+            }
+        }
 
-            callback(
-                processed.load(Ordering::Relaxed),
-                total,
-                &format!(
-                    "BSA {}/{}: {} ({} files)",
-                    bsa_idx + 1,
-                    num_bsas,
-                    bsa_name,
-                    assets_for_bsa.len()
-                ),
-            );
+        enum Work<'a> {
+            Loose(&'a Asset),
+            Packed {
+                source: usize,
+                file: &'a TesFile<'static>,
+                assets: Vec<&'a Asset>,
+            },
+        }
 
+        // Loose-file and MPI assets go first: they are cheap (MPI data is
+        // already in memory), include the large ESM patches, and three TTW
+        // output archives depend on them.
+        let mut work: Vec<Work> = dir_assets.iter().map(|asset| Work::Loose(asset)).collect();
+        for (source, (open, assets_for_bsa)) in opened.iter().enumerate() {
             let mut path_to_assets: HashMap<String, Vec<&Asset>> = HashMap::new();
-            for asset in assets_for_bsa {
+            for asset in assets_for_bsa.iter() {
                 let normalized = asset.source_path.replace('/', "\\").to_lowercase();
                 path_to_assets.entry(normalized).or_default().push(asset);
             }
 
-            let (archive, compression_options) = {
-                use ba2::tes4::{
-                    Archive as TesArchive, ArchiveOptions, FileCompressionOptions as FcOpts,
-                };
-                use ba2::Reader as BsaReader;
-                let (archive, options): (TesArchive<'static>, ArchiveOptions) =
-                    match TesArchive::read(bsa_path.as_path()) {
-                        Ok(a) => a,
-                        Err(e) => {
-                            warn!("Failed to open {}: {}", bsa_name, e);
-                            let missing_count = assets_for_bsa.len();
-                            failed.fetch_add(missing_count, Ordering::Relaxed);
-                            processed.fetch_add(missing_count, Ordering::Relaxed);
-                            continue;
-                        }
+            for (dir_key, folder) in open.archive.iter() {
+                if path_to_assets.is_empty() {
+                    break;
+                }
+                let dir_name = String::from_utf8_lossy(dir_key.name().as_bytes()).to_lowercase();
+                for (file_key, file) in folder.iter() {
+                    let file_name =
+                        String::from_utf8_lossy(file_key.name().as_bytes()).to_lowercase();
+                    let full_path = if dir_name.is_empty() || dir_name == "." {
+                        file_name
+                    } else {
+                        format!("{}\\{}", dir_name, file_name)
                     };
-                (archive, FcOpts::from(&options))
-            };
-
-            let matched = {
-                let mut matched: Vec<(Vec<&Asset>, &ba2::tes4::File<'static>)> = Vec::new();
-                use ba2::ByteSlice;
-                for (dir_key, folder) in archive.iter() {
-                    if path_to_assets.is_empty() {
-                        break;
-                    }
-                    let dir_name =
-                        String::from_utf8_lossy(dir_key.name().as_bytes()).to_lowercase();
-                    for (file_key, file) in folder.iter() {
-                        let file_name =
-                            String::from_utf8_lossy(file_key.name().as_bytes()).to_lowercase();
-                        let full_path = if dir_name.is_empty() || dir_name == "." {
-                            file_name
-                        } else {
-                            format!("{}\\{}", dir_name, file_name)
-                        };
-                        if let Some(assets_needing) = path_to_assets.remove(&full_path) {
-                            matched.push((assets_needing, file));
-                        }
+                    if let Some(assets) = path_to_assets.remove(&full_path) {
+                        work.push(Work::Packed {
+                            source,
+                            file,
+                            assets,
+                        });
                     }
                 }
-                matched
-            };
+            }
 
-            let success_ref = &success;
-            let failed_ref = &failed;
-            let errors_ref = &errors;
-            let processed_ref = &processed;
-            let callback_ref = &callback;
-            let staged_ref = &staged_counts;
-            let expected_ref = &expected;
-            let ready_tx = &bsa_ready_tx;
+            // Files the manifest expects but the archive lacks used to be
+            // skipped silently; report them as failures.
+            for (path, assets_missing) in path_to_assets {
+                for asset in assets_missing {
+                    finish(
+                        asset,
+                        Err(anyhow::anyhow!("{} not found in source archive", path)),
+                        &open.phase,
+                    );
+                }
+            }
+        }
 
-            matched.par_iter().for_each(|(assets_needing, file)| {
+        callback(
+            processed.load(Ordering::Relaxed),
+            total,
+            &format!("Processing {} files from {} archives...", work.len(), opened.len()),
+        );
+
+        work.into_iter().par_bridge().for_each(|item| match item {
+            Work::Loose(asset) => {
+                finish(
+                    asset,
+                    self.process_asset(asset),
+                    "Processing package and loose files",
+                );
+            }
+            Work::Packed {
+                source,
+                file,
+                assets,
+            } => {
+                let open = &opened[source].0;
                 let decompressed;
                 let data: &[u8] = if file.is_decompressed() {
                     file.as_bytes()
                 } else {
-                    match file.decompress(&compression_options) {
+                    match file.decompress(&open.options) {
                         Ok(d) => {
                             decompressed = d;
                             decompressed.as_bytes()
                         }
                         Err(e) => {
-                            for asset in assets_needing {
-                                failed_ref.fetch_add(1, Ordering::Relaxed);
-                                let error_msg = format!(
-                                    "{} (op={}): decompression failed: {}",
-                                    asset.source_path, asset.op_type, e
+                            for asset in assets {
+                                finish(
+                                    asset,
+                                    Err(anyhow::anyhow!("decompression failed: {}", e)),
+                                    &open.phase,
                                 );
-                                warn!("{}", error_msg);
-                                if let Ok(mut errs) = errors_ref.lock() {
-                                    if errs.len() < 100 {
-                                        errs.push(error_msg);
-                                    }
-                                }
-                                processed_ref.fetch_add(1, Ordering::Relaxed);
                             }
                             return;
                         }
                     }
                 };
 
-                for asset in assets_needing {
+                for asset in assets {
                     let result = if asset.op_type == OpType::Copy as i32 {
                         self.copy_bsa_file(asset, file, data)
                     } else {
                         self.process_asset_with_data(asset, data)
                     };
-                    match &result {
-                        Ok(_) => {
-                            success_ref.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(e) => {
-                            failed_ref.fetch_add(1, Ordering::Relaxed);
-                            let error_msg =
-                                format!("{} (op={}): {}", asset.source_path, asset.op_type, e);
-                            warn!("{}", error_msg);
-                            if let Ok(mut errs) = errors_ref.lock() {
-                                if errs.len() < 100 {
-                                    errs.push(error_msg);
-                                }
-                            }
-                        }
-                    }
-                    let current = processed_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                    if current.is_multiple_of(100) || current <= 5 {
-                        callback_ref(current, total, &format!("BSA {}/{}", bsa_idx + 1, num_bsas));
-                    }
-                    if result.is_ok() {
-                        if let Some(counter) = staged_ref.get(&asset.target_loc) {
-                            let new_count = counter.fetch_add(1, Ordering::Relaxed) + 1;
-                            if let Some(&expected_count) = expected_ref.get(&asset.target_loc) {
-                                if new_count == expected_count {
-                                    let _ = ready_tx.send(asset.target_loc);
-                                }
-                            }
-                        }
-                    }
+                    finish(asset, result, &open.phase);
                 }
-            });
-        }
+            }
+        });
+        drop(opened);
 
-        // === Step 3: Process directory assets ===
-        if !dir_assets.is_empty() {
-            callback(
-                processed.load(Ordering::Relaxed),
-                total,
-                "Processing directory assets...",
-            );
-
-            dir_assets.par_iter().for_each(|asset| {
-                let result = self.process_asset(asset);
-                match &result {
-                    Ok(_) => {
-                        success.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(e) => {
-                        failed.fetch_add(1, Ordering::Relaxed);
-                        let error_msg =
-                            format!("{} (op={}): {}", asset.source_path, asset.op_type, e);
-                        warn!("{}", error_msg);
-                        push_limited_error(&errors, error_msg, 100);
-                    }
-                }
-
-                let current = processed.fetch_add(1, Ordering::Relaxed) + 1;
-                if current.is_multiple_of(100) || current == total {
-                    callback(current, total, "Processing loose files");
-                }
-                if result.is_ok() {
-                    if let Some(counter) = staged_counts.get(&asset.target_loc) {
-                        let new_count = counter.fetch_add(1, Ordering::Relaxed) + 1;
-                        if let Some(&expected_count) = expected.get(&asset.target_loc) {
-                            if new_count == expected_count {
-                                let _ = bsa_ready_tx.send(asset.target_loc);
-                            }
-                        }
-                    }
-                }
-            });
-        }
-
+        // === Step 3: build anything not already built ===
         drop(bsa_ready_tx);
         bsa_builder_handle
             .join()
             .map_err(|_| anyhow::anyhow!("BSA builder thread panicked"))?;
 
-        {
-            let mut writer = self
-                .bsa_writer
-                .lock()
-                .map_err(|_| anyhow::anyhow!("BSA writer lock poisoned"))?;
-            let remaining_keys: Vec<i32> = writer
-                .bsa_location_indices()
-                .into_iter()
-                .filter(|idx| writer.file_count(*idx).unwrap_or(0) > 0)
-                .collect();
-
-            for loc_idx in remaining_keys {
-                if let Some((bsa_name, builder)) = writer.take_builder(loc_idx) {
-                    let file_count = builder.file_count();
-                    let output_path = self.dest_dir.join(&bsa_name);
-                    drop(writer);
-
-                    callback(
-                        processed.load(Ordering::Relaxed),
-                        total,
-                        &format!(
-                            "Building remaining BSA: {} ({} files)",
-                            bsa_name, file_count
-                        ),
-                    );
-                    match builder.build(&output_path) {
-                        Ok(_) => {
-                            bsa_build_success.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(e) => {
-                            warn!("BSA build failed: {} - {}", bsa_name, e);
-                            bsa_build_fail.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-
-                    writer = self
-                        .bsa_writer
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("BSA writer lock poisoned"))?;
+        loop {
+            let next = {
+                let mut writer = self
+                    .bsa_writer
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("BSA writer lock poisoned"))?;
+                let key = writer
+                    .bsa_location_indices()
+                    .into_iter()
+                    .find(|idx| writer.file_count(*idx).unwrap_or(0) > 0);
+                key.and_then(|idx| writer.take_builder(idx))
+            };
+            let Some((bsa_name, builder)) = next else {
+                break;
+            };
+            callback(
+                processed.load(Ordering::Relaxed),
+                total,
+                &format!(
+                    "Building remaining BSA: {} ({} files)",
+                    bsa_name,
+                    builder.file_count()
+                ),
+            );
+            match builder.build(&self.dest_dir.join(&bsa_name)) {
+                Ok(()) => {
+                    bsa_build_success.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    warn!("BSA build failed: {} - {:#}", bsa_name, e);
+                    bsa_build_fail.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
 
         let final_success = success.load(Ordering::Relaxed);
         let final_failed = failed.load(Ordering::Relaxed);
-        let bsa_ok = bsa_build_success.load(Ordering::Relaxed);
-        let bsa_err = bsa_build_fail.load(Ordering::Relaxed);
-
         if final_failed > 0 {
             warn!(
                 "Processing complete: {} succeeded, {} failed",
@@ -602,14 +641,12 @@ impl AssetProcessor {
             );
         }
 
-        let final_errors = take_errors(errors);
-
         Ok(ProcessingStats {
             success: final_success,
             failed: final_failed,
-            bsa_success: bsa_ok,
-            bsa_failed: bsa_err,
-            errors: final_errors,
+            bsa_success: bsa_build_success.load(Ordering::Relaxed),
+            bsa_failed: bsa_build_fail.load(Ordering::Relaxed),
+            errors: take_errors(errors),
             memory: None,
             timings: None,
         })
