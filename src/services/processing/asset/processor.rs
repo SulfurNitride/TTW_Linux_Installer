@@ -7,10 +7,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tracing::{info, warn};
 
-use super::stats::ProcessingStats;
+use super::stats::{OpType, ProcessingStats};
 use crate::models::{Asset, Location};
 use crate::services::{
-    BsaHandler, BsaWriterManager, LocationResolver, MpiPathIndex, MpiStore, XdeltaManager,
+    BsaHandler, BsaWriterManager, LocationResolver, MpiPathIndex, MpiStore, StreamingBsaBuilder,
+    XdeltaManager,
 };
 
 /// Processes assets from TTW manifest (thread-safe)
@@ -209,6 +210,41 @@ impl AssetProcessor {
         self
     }
 
+    /// Handle to the BSA builder for a target location, if it is a BSA target.
+    /// The manager lock is held only long enough to clone the handle.
+    pub(super) fn target_builder(
+        &self,
+        location_index: i32,
+    ) -> Result<Option<Arc<StreamingBsaBuilder>>> {
+        Ok(self
+            .bsa_writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("BSA writer lock poisoned"))?
+            .builder(location_index))
+    }
+
+    /// Copy an unmodified file out of a source BSA. Uncompressed source files
+    /// going into a BSA are referenced from the source memory map rather than
+    /// copied through RAM and the staging file.
+    fn copy_bsa_file(
+        &self,
+        asset: &Asset,
+        file: &ba2::tes4::File<'static>,
+        data: &[u8],
+    ) -> Result<()> {
+        if self.dry_run {
+            return Ok(());
+        }
+        if let Some(builder) = self.target_builder(asset.target_loc)? {
+            let target = asset.effective_target_path().replace('\\', "/");
+            if builder.add_mapped(&target, file)? {
+                return Ok(());
+            }
+            return builder.add_file(&target, data);
+        }
+        self.write_to_target(asset, data)
+    }
+
     /// Process assets with sequential BSA pipeline and progress callback for GUI.
     /// Same algorithm as `process_assets_streaming` but with GUI progress callbacks.
     pub fn process_assets_streaming_with_callback<F>(
@@ -348,7 +384,7 @@ impl AssetProcessor {
                     Archive as TesArchive, ArchiveOptions, FileCompressionOptions as FcOpts,
                 };
                 use ba2::Reader as BsaReader;
-                let (archive, options): (TesArchive, ArchiveOptions) =
+                let (archive, options): (TesArchive<'static>, ArchiveOptions) =
                     match TesArchive::read(bsa_path.as_path()) {
                         Ok(a) => a,
                         Err(e) => {
@@ -363,7 +399,7 @@ impl AssetProcessor {
             };
 
             let matched = {
-                let mut matched: Vec<(Vec<&Asset>, &ba2::tes4::File<'_>)> = Vec::new();
+                let mut matched: Vec<(Vec<&Asset>, &ba2::tes4::File<'static>)> = Vec::new();
                 use ba2::ByteSlice;
                 for (dir_key, folder) in archive.iter() {
                     if path_to_assets.is_empty() {
@@ -397,11 +433,15 @@ impl AssetProcessor {
             let ready_tx = &bsa_ready_tx;
 
             matched.par_iter().for_each(|(assets_needing, file)| {
-                let data = if file.is_decompressed() {
-                    file.as_bytes().to_vec()
+                let decompressed;
+                let data: &[u8] = if file.is_decompressed() {
+                    file.as_bytes()
                 } else {
                     match file.decompress(&compression_options) {
-                        Ok(d) => d.as_bytes().to_vec(),
+                        Ok(d) => {
+                            decompressed = d;
+                            decompressed.as_bytes()
+                        }
                         Err(e) => {
                             for asset in assets_needing {
                                 failed_ref.fetch_add(1, Ordering::Relaxed);
@@ -423,7 +463,11 @@ impl AssetProcessor {
                 };
 
                 for asset in assets_needing {
-                    let result = self.process_asset_with_data(asset, &data);
+                    let result = if asset.op_type == OpType::Copy as i32 {
+                        self.copy_bsa_file(asset, file, data)
+                    } else {
+                        self.process_asset_with_data(asset, data)
+                    };
                     match &result {
                         Ok(_) => {
                             success_ref.fetch_add(1, Ordering::Relaxed);

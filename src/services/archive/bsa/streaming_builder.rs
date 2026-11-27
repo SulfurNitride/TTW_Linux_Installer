@@ -1,51 +1,81 @@
 use anyhow::{bail, Context, Result};
 use ba2::tes4::{
     Archive, ArchiveFlags, ArchiveKey, ArchiveOptions, ArchiveTypes, Directory, DirectoryKey,
-    File as BsaFile, Version,
+    File as BsaFile, FileCompressionOptions, Version,
 };
 use ba2::CompressableFrom;
+use memmap2::Mmap;
 use rayon::prelude::*;
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read as IoRead, Seek, SeekFrom, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-/// Entry metadata for a file in the staging area
-#[derive(Clone)]
-struct StagingEntry {
-    offset: u64,
-    size: usize,
+/// Where the bytes for one archive entry live until the archive is built.
+enum Entry {
+    /// Uncompressed file borrowed straight from a memory-mapped source BSA.
+    /// Cloning a mapped `ba2` file only bumps the mapping's reference count,
+    /// so plain copies never touch RAM or the staging file.
+    Mapped(BsaFile<'static>),
+    /// Generated data (patched, re-encoded, MPI-provided) in the staging file.
+    Staged { offset: u64, size: usize },
 }
 
-/// Thread-safe streaming BSA builder that writes to disk instead of RAM
+/// Thread-safe, low-memory BSA builder.
 ///
-/// Instead of accumulating all file data in a HashMap (which uses 10-15GB+ RAM),
-/// this writes files to a temporary staging file and only keeps lightweight
-/// metadata (~100 bytes per file) in memory.
-///
-/// Memory usage during add_file: ~100 bytes per file (metadata only)
-/// Memory usage during build: One BSA's worth of data (not ALL BSAs combined)
-///
-/// For 50,000 files averaging 200KB across 10 BSAs:
-/// - Old approach: ALL files in RAM = ~10GB peak
-/// - New approach: ONE BSA at a time = ~1GB peak (10x reduction)
+/// * Generated files are written once to a per-archive staging file with
+///   positional writes, so worker threads never serialize on a lock while
+///   copying bytes.
+/// * Unmodified files copied from an uncompressed source BSA are kept as
+///   references into that archive's memory map; their bytes are read exactly
+///   once, when the output archive is written.
+/// * `build` memory-maps the staging file instead of reading it into RAM.
+///   Every byte the builder holds is backed by a file, so the kernel can evict
+///   it under memory pressure instead of the process running out of RAM.
 pub struct StreamingBsaBuilder {
-    /// Path to staging file
     staging_path: PathBuf,
-    /// Staging file writer (mutex for thread-safe writes)
-    staging_writer: Mutex<Option<BufWriter<File>>>,
-    /// Current write offset in staging file
-    current_offset: AtomicU64,
-    /// File entries: dir_path -> file_name -> (offset, size)
-    entries: Mutex<HashMap<String, HashMap<String, StagingEntry>>>,
-    /// Total number of files added
+    staging_file: File,
+    next_offset: AtomicU64,
+    /// dir_path -> file_name -> entry. Later additions of the same path win.
+    entries: Mutex<HashMap<String, HashMap<String, Entry>>>,
     file_count: AtomicUsize,
-    /// Archive settings
     archive_flags: ArchiveFlags,
     archive_types: ArchiveTypes,
     version: Version,
+}
+
+#[cfg(unix)]
+fn write_all_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let written = file.seek_write(buf, offset)?;
+        if written == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        buf = &buf[written..];
+        offset += written as u64;
+    }
+    Ok(())
+}
+
+fn split_archive_path(file_path: &str) -> (String, String) {
+    let normalized = file_path.replace('\\', "/");
+    let normalized = normalized.trim_start_matches('/');
+    match normalized.rfind('/') {
+        Some(idx) => (
+            normalized[..idx].to_string(),
+            normalized[idx + 1..].to_string(),
+        ),
+        None => (".".to_string(), normalized.to_string()),
+    }
 }
 
 impl StreamingBsaBuilder {
@@ -56,7 +86,8 @@ impl StreamingBsaBuilder {
         types: ArchiveTypes,
         version: Version,
     ) -> Result<Self> {
-        // Create staging file in the output directory (not temp - temp may be tmpfs with limited space)
+        // Staging lives in the output directory, not /tmp, which is often a
+        // small tmpfs that would put the data back in RAM.
         let staging_path = staging_dir.join(format!(
             ".ttw_bsa_staging_{}_{}.tmp",
             std::process::id(),
@@ -66,14 +97,19 @@ impl StreamingBsaBuilder {
                 .as_nanos()
         ));
 
-        let file = File::create(&staging_path).with_context(|| {
-            format!("Failed to create staging file: {}", staging_path.display())
-        })?;
+        let staging_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&staging_path)
+            .with_context(|| {
+                format!("Failed to create staging file: {}", staging_path.display())
+            })?;
 
         Ok(Self {
             staging_path,
-            staging_writer: Mutex::new(Some(BufWriter::with_capacity(1024 * 1024, file))), // 1MB buffer
-            current_offset: AtomicU64::new(0),
+            staging_file,
+            next_offset: AtomicU64::new(0),
             entries: Mutex::new(HashMap::new()),
             file_count: AtomicUsize::new(0),
             archive_flags: flags,
@@ -82,61 +118,45 @@ impl StreamingBsaBuilder {
         })
     }
 
-    /// Add a file to the archive (thread-safe)
-    /// Data is written immediately to disk, only metadata kept in RAM
-    pub fn add_file(&self, file_path: &str, data: Vec<u8>) -> Result<()> {
-        let data_len = data.len();
-
-        // Normalize path separators and split into dir/file
-        let normalized = file_path.replace('\\', "/");
-        let normalized = normalized.trim_start_matches('/');
-
-        let (dir_path, file_name) = if let Some(idx) = normalized.rfind('/') {
-            (
-                normalized[..idx].to_string(),
-                normalized[idx + 1..].to_string(),
-            )
-        } else {
-            (".".to_string(), normalized.to_string())
-        };
-
-        // Write to staging file (under lock)
-        let offset = {
-            let mut writer_guard = self
-                .staging_writer
-                .lock()
-                .map_err(|_| anyhow::anyhow!("BSA staging writer lock poisoned"))?;
-            let writer = writer_guard
-                .as_mut()
-                .ok_or_else(|| anyhow::anyhow!("Staging file already closed"))?;
-            let offset = self.current_offset.load(Ordering::SeqCst);
-
-            writer
-                .write_all(&data)
-                .with_context(|| "Failed to write to BSA staging file")?;
-
-            self.current_offset
-                .fetch_add(data_len as u64, Ordering::SeqCst);
-            offset
-        };
-
-        // Store only metadata (under separate lock to minimize contention)
-        {
-            let mut entries = self
-                .entries
-                .lock()
-                .map_err(|_| anyhow::anyhow!("BSA staging entries lock poisoned"))?;
-            entries.entry(dir_path).or_default().insert(
-                file_name,
-                StagingEntry {
-                    offset,
-                    size: data_len,
-                },
-            );
-        }
-
+    fn insert_entry(&self, file_path: &str, entry: Entry) -> Result<()> {
+        let (dir_path, file_name) = split_archive_path(file_path);
+        let mut entries = self
+            .entries
+            .lock()
+            .map_err(|_| anyhow::anyhow!("BSA staging entries lock poisoned"))?;
+        entries.entry(dir_path).or_default().insert(file_name, entry);
+        drop(entries);
         self.file_count.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Add generated file data (thread-safe). The bytes go to the staging
+    /// file immediately; only ~100 bytes of metadata stay in RAM.
+    pub fn add_file(&self, file_path: &str, data: &[u8]) -> Result<()> {
+        let offset = self
+            .next_offset
+            .fetch_add(data.len() as u64, Ordering::Relaxed);
+        write_all_at(&self.staging_file, data, offset)
+            .with_context(|| format!("Failed to write {} to BSA staging file", file_path))?;
+        self.insert_entry(
+            file_path,
+            Entry::Staged {
+                offset,
+                size: data.len(),
+            },
+        )
+    }
+
+    /// Add an unmodified file from a memory-mapped source archive without
+    /// copying it. Returns `false` (and adds nothing) when the file is
+    /// compressed, in which case the caller should decompress it and use
+    /// [`add_file`](Self::add_file).
+    pub fn add_mapped(&self, file_path: &str, file: &BsaFile<'static>) -> Result<bool> {
+        if !file.is_decompressed() {
+            return Ok(false);
+        }
+        self.insert_entry(file_path, Entry::Mapped(file.clone()))?;
+        Ok(true)
     }
 
     /// Get the number of files added
@@ -149,101 +169,74 @@ impl StreamingBsaBuilder {
         self.file_count() == 0
     }
 
-    /// Build and write the BSA archive to disk
-    /// Phase 1: Read files from staging
-    /// Phase 2: Compress files in PARALLEL across all cores
-    /// Phase 3: Assemble archive from pre-compressed files and write
-    pub fn build(self, output_path: &Path) -> Result<()> {
-        use ba2::tes4::FileCompressionOptions;
-
+    /// Build and write the BSA archive to disk.
+    ///
+    /// Uncompressed archives (everything TTW 3.4 creates) are written straight
+    /// from the source and staging memory maps. Compressed archives compress
+    /// each file in parallel first.
+    pub fn build(&self, output_path: &Path) -> Result<()> {
         if self.is_empty() {
             bail!("Cannot create empty BSA archive");
         }
 
-        let should_compress = self.archive_flags.contains(ArchiveFlags::COMPRESSED);
-
-        // Flush and close the staging writer
-        {
-            let mut writer_guard = self
-                .staging_writer
-                .lock()
-                .map_err(|_| anyhow::anyhow!("BSA staging writer lock poisoned"))?;
-            if let Some(mut writer) = writer_guard.take() {
-                writer.flush()?;
-            }
-        }
-
-        // Get the entries (take ownership via std::mem::take)
         let entries = {
-            let mut entries_guard = self
+            let mut guard = self
                 .entries
                 .lock()
                 .map_err(|_| anyhow::anyhow!("BSA staging entries lock poisoned"))?;
-            std::mem::take(&mut *entries_guard)
+            std::mem::take(&mut *guard)
         };
 
-        // Open staging file for reading
-        let staging_file = File::open(&self.staging_path)
-            .with_context(|| "Failed to open staging file for reading")?;
-        let mut staging_reader = BufReader::with_capacity(1024 * 1024, staging_file);
+        let staged_len = self.next_offset.load(Ordering::Relaxed);
+        // SAFETY: the staging file is private to this builder, which has
+        // finished writing to it; nothing modifies it while it is mapped.
+        let staging_map = if staged_len > 0 {
+            Some(unsafe { Mmap::map(&self.staging_file) }.with_context(|| {
+                format!(
+                    "Failed to map staging file: {}",
+                    self.staging_path.display()
+                )
+            })?)
+        } else {
+            None
+        };
+        let staged: &[u8] = staging_map.as_deref().unwrap_or(&[]);
 
-        // Phase 1: Read all files from staging into flat vec for parallel processing
-        struct FileEntry {
-            dir_path: String,
-            file_name: String,
-            data: Vec<u8>,
-        }
-
-        let mut file_entries: Vec<FileEntry> = Vec::new();
-        for (dir_path, files) in entries {
-            for (file_name, entry) in files {
-                let mut data = vec![0u8; entry.size];
-                staging_reader.seek(SeekFrom::Start(entry.offset))?;
-                staging_reader.read_exact(&mut data)?;
-                file_entries.push(FileEntry {
-                    dir_path: dir_path.clone(),
-                    file_name,
-                    data,
-                });
+        let mut files: Vec<(String, String, BsaFile<'_>)> = Vec::with_capacity(self.file_count());
+        for (dir_path, dir_entries) in entries {
+            for (file_name, entry) in dir_entries {
+                let file = match entry {
+                    Entry::Mapped(file) => file,
+                    Entry::Staged { offset, size } => {
+                        let start = offset as usize;
+                        let bytes = staged.get(start..start + size).with_context(|| {
+                            format!("Staging data out of range for {dir_path}/{file_name}")
+                        })?;
+                        BsaFile::from_decompressed(bytes)
+                    }
+                };
+                files.push((dir_path.clone(), file_name, file));
             }
         }
 
-        // Close staging reader and clean up staging file
-        drop(staging_reader);
-        let _ = fs::remove_file(&self.staging_path);
+        if self.archive_flags.contains(ArchiveFlags::COMPRESSED) {
+            let version = self.version;
+            files = files
+                .into_par_iter()
+                .map(|(dir_path, file_name, file)| {
+                    let options = FileCompressionOptions::builder().version(version).build();
+                    let compressed = file.compress(&options).with_context(|| {
+                        format!("Failed to compress: {}/{}", dir_path, file_name)
+                    })?;
+                    Ok((dir_path, file_name, compressed))
+                })
+                .collect::<Result<_>>()?;
+        }
 
-        // Phase 2: Compress files in PARALLEL (the expensive part)
-        // Consume file_entries to avoid cloning data
-        let version = self.version;
-        let processed: Result<Vec<(String, String, BsaFile<'static>)>> = file_entries
-            .into_par_iter()
-            .map(|entry| {
-                let uncompressed = BsaFile::from_decompressed(entry.data.into_boxed_slice());
-
-                let file = if should_compress {
-                    let compression_options =
-                        FileCompressionOptions::builder().version(version).build();
-                    uncompressed
-                        .compress(&compression_options)
-                        .with_context(|| {
-                            format!("Failed to compress: {}/{}", entry.dir_path, entry.file_name)
-                        })?
-                } else {
-                    uncompressed
-                };
-
-                Ok((entry.dir_path, entry.file_name, file))
-            })
-            .collect();
-
-        let processed = processed?;
-
-        // Phase 3: Assemble archive from pre-compressed files
         let mut archive = Archive::new();
-        for (dir_path, file_name, file) in processed {
+        for (dir_path, file_name, file) in files {
             let archive_key = ArchiveKey::from(dir_path.as_bytes());
             let directory_key = DirectoryKey::from(file_name.as_bytes());
-
             match archive.get_mut(&archive_key) {
                 Some(directory) => {
                     directory.insert(directory_key, file);
@@ -256,27 +249,30 @@ impl StreamingBsaBuilder {
             }
         }
 
-        // Set up write options
         let options = ArchiveOptions::builder()
             .version(self.version)
             .flags(self.archive_flags)
             .types(self.archive_types)
             .build();
 
-        // Create parent directory if needed
         if let Some(parent) = output_path.parent() {
             fs::create_dir_all(parent)?;
         }
 
-        // Write the archive (all files already compressed, just writes bytes)
         let file = File::create(output_path)
             .with_context(|| format!("Failed to create BSA file: {}", output_path.display()))?;
-        let mut writer = BufWriter::new(file);
-
+        let mut writer = BufWriter::with_capacity(8 * 1024 * 1024, file);
         archive
             .write(&mut writer, &options)
             .with_context(|| format!("Failed to write BSA: {}", output_path.display()))?;
+        writer
+            .flush()
+            .with_context(|| format!("Failed to write BSA: {}", output_path.display()))?;
 
+        // Release source mappings and the staging data as soon as possible.
+        drop(archive);
+        drop(staging_map);
+        let _ = fs::remove_file(&self.staging_path);
         Ok(())
     }
 
@@ -288,7 +284,6 @@ impl StreamingBsaBuilder {
 
 impl Drop for StreamingBsaBuilder {
     fn drop(&mut self) {
-        // Clean up staging file if it still exists
         let _ = fs::remove_file(&self.staging_path);
     }
 }

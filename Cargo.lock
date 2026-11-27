@@ -3863,6 +3863,7 @@ dependencies = [
  "libc",
  "lz4_flex",
  "md-5",
+ "memmap2",
  "mp3lame-encoder",
  "oxidelta",
  "rayon",

@@ -4,6 +4,7 @@ use ba2::tes4::{ArchiveFlags, ArchiveTypes, Version};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tracing::info;
 
 /// These prefixes are internal identifiers, not part of actual output filenames
@@ -33,7 +34,7 @@ fn strip_bsa_prefix(name: &str) -> &str {
 pub struct BsaWriterManager {
     /// BSA builders keyed by location index
     /// Uses StreamingBsaBuilder for disk-backed storage instead of RAM
-    builders: HashMap<i32, (String, StreamingBsaBuilder)>, // (bsa_name, builder)
+    builders: HashMap<i32, (String, Arc<StreamingBsaBuilder>)>, // (bsa_name, builder)
     /// Directory for staging files (uses output dir, not temp)
     staging_dir: PathBuf,
 }
@@ -156,7 +157,7 @@ impl BsaWriterManager {
         );
 
         self.builders
-            .insert(location_index, (output_name.to_string(), builder));
+            .insert(location_index, (output_name.to_string(), Arc::new(builder)));
         Ok(())
     }
 
@@ -178,13 +179,18 @@ impl BsaWriterManager {
     }
 
     /// Add a file to a BSA (thread-safe, writes to disk immediately)
-    pub fn add_file(&self, location_index: i32, file_path: &str, data: Vec<u8>) -> Result<()> {
-        let (_, builder) = self
-            .builders
-            .get(&location_index)
-            .ok_or_else(|| anyhow::anyhow!("Location {} is not a BSA target", location_index))?;
+    pub fn add_file(&self, location_index: i32, file_path: &str, data: &[u8]) -> Result<()> {
+        self.builder(location_index)
+            .ok_or_else(|| anyhow::anyhow!("Location {} is not a BSA target", location_index))?
+            .add_file(file_path, data)
+    }
 
-        builder.add_file(file_path, data)
+    /// Shared handle to a target's builder, so callers can add files without
+    /// holding the manager's lock while bytes are written.
+    pub fn builder(&self, location_index: i32) -> Option<Arc<StreamingBsaBuilder>> {
+        self.builders
+            .get(&location_index)
+            .map(|(_, builder)| Arc::clone(builder))
     }
 
     /// Get file count for a specific BSA
@@ -196,7 +202,10 @@ impl BsaWriterManager {
 
     /// Take a builder out of the manager for independent building.
     /// Returns (bsa_name, builder) if the location exists and has files.
-    pub fn take_builder(&mut self, location_index: i32) -> Option<(String, StreamingBsaBuilder)> {
+    pub fn take_builder(
+        &mut self,
+        location_index: i32,
+    ) -> Option<(String, Arc<StreamingBsaBuilder>)> {
         self.builders
             .remove(&location_index)
             .filter(|(_, b)| !b.is_empty())

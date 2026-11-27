@@ -182,17 +182,13 @@ impl AssetProcessor {
     }
 
     /// Write data to target location
-    fn write_to_target(&self, asset: &Asset, data: &[u8]) -> Result<()> {
-        let writer = self
-            .bsa_writer
-            .lock()
-            .map_err(|_| anyhow::anyhow!("BSA writer lock poisoned"))?;
-        if writer.is_bsa_location(asset.target_loc) {
-            let target_file = asset.target_path.as_deref().unwrap_or(&asset.source_path);
-            let normalized = target_file.replace('\\', "/");
-            writer.add_file(asset.target_loc, &normalized, data.to_vec())?;
+    pub(super) fn write_to_target(&self, asset: &Asset, data: &[u8]) -> Result<()> {
+        // Clone the builder handle and release the manager lock before writing,
+        // so worker threads do not serialize on it.
+        if let Some(builder) = self.target_builder(asset.target_loc)? {
+            let normalized = asset.effective_target_path().replace('\\', "/");
+            builder.add_file(&normalized, data)?;
         } else {
-            drop(writer);
             let target_path = self.get_target_path(asset)?;
 
             if let Some(parent) = target_path.parent() {
