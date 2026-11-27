@@ -41,10 +41,10 @@ impl AssetProcessor {
         let normalized = relative_path.replace('\\', "/");
         let normalized = normalized.trim_start_matches("./").trim_start_matches('/');
 
-        // Try in-memory store first (instant HashMap lookup)
+        // Memory-mapped package first (index lookup, decompressed on demand)
         if let Some(ref store) = self.mpi_store {
-            if let Some(data) = store.get(normalized) {
-                return Ok(data.to_vec());
+            if let Some(data) = store.get(normalized)? {
+                return Ok(data.into_owned());
             }
         }
 

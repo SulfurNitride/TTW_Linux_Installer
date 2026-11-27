@@ -526,34 +526,24 @@ where
     F: Fn(InstallEvent) + Sync,
 {
     if MpiExtractor::is_mpi_file(&request.mpi_path) {
-        let mut sys = sysinfo::System::new();
-        sys.refresh_memory();
-        let available_gb = sys.available_memory() as f64 / 1024.0 / 1024.0 / 1024.0;
-        let use_inmemory = available_gb >= 10.0;
+        // The store memory-maps the package and decompresses files on demand,
+        // so it needs little RAM and replaces the old low-memory fallback of
+        // extracting all 27k files to disk first.
+        let store = MpiStore::load(&request.mpi_path)?;
+        emit(InstallEvent::log(format!(
+            "MPI package indexed: {} files (memory-mapped)",
+            store.file_count()
+        )));
         let extract_dir = mpi_work_dir(request);
+        let manifest_dir = extract_dir.join("_package");
+        std::fs::create_dir_all(&manifest_dir)?;
 
-        if use_inmemory {
-            let store = MpiStore::load(&request.mpi_path)?;
-            std::fs::create_dir_all(&extract_dir)?;
-            let manifest_dir = extract_dir.join("_package");
-            std::fs::create_dir_all(&manifest_dir)?;
+        let manifest_data = store
+            .get_manifest()?
+            .ok_or_else(|| anyhow::anyhow!("No manifest found in MPI package"))?;
+        std::fs::write(manifest_dir.join("index.json"), &manifest_data)?;
 
-            if let Some(manifest_data) = store.get_manifest() {
-                std::fs::write(manifest_dir.join("index.json"), manifest_data)?;
-            } else {
-                bail!("No manifest found in MPI package");
-            }
-
-            Ok((extract_dir, true, Some(store), None))
-        } else {
-            emit(InstallEvent::log(format!(
-                "System has {:.1} GB available RAM, using disk extraction (need 10+ GB for in-memory mode)",
-                available_gb
-            )));
-            let extracted = MpiExtractor::extract_to(&request.mpi_path, &extract_dir)?;
-            let index = MpiPathIndex::build(&extracted)?;
-            Ok((extracted, true, None, Some(index)))
-        }
+        Ok((extract_dir, true, Some(store), None))
     } else if request.mpi_path.is_dir() {
         let index = MpiPathIndex::build(&request.mpi_path)?;
         Ok((request.mpi_path.clone(), false, None, Some(index)))
