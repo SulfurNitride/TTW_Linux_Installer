@@ -411,6 +411,10 @@ impl AudioProcessor {
         encoder.bitrate_management_strategy(VorbisBitrateManagementStrategy::QualityVbr {
             target_quality: quality,
         });
+        // vorbis_rs picks a random Ogg stream serial by default, which made
+        // every install produce different bytes. A serial derived from the
+        // input keeps output reproducible, so installs can be hash-verified.
+        encoder.stream_serial(Self::stream_serial_for(channel_data, sample_rate));
 
         let mut encoder = encoder
             .build()
@@ -431,6 +435,28 @@ impl AudioProcessor {
             .map_err(|e| anyhow::anyhow!("Failed to finish encoding: {:?}", e))?;
 
         Ok(output)
+    }
+
+    /// Deterministic Ogg stream serial (FNV-1a over the stream shape and a
+    /// sample of the audio). Any stable value is valid for a single stream.
+    fn stream_serial_for(channel_data: &[Vec<f32>], sample_rate: u32) -> i32 {
+        let mut hash: u32 = 0x811c_9dc5;
+        let mut mix = |value: u32| {
+            for byte in value.to_le_bytes() {
+                hash ^= u32::from(byte);
+                hash = hash.wrapping_mul(0x0100_0193);
+            }
+        };
+        mix(sample_rate);
+        mix(channel_data.len() as u32);
+        for channel in channel_data {
+            mix(channel.len() as u32);
+            let step = (channel.len() / 64).max(1);
+            for sample in channel.iter().step_by(step) {
+                mix(sample.to_bits());
+            }
+        }
+        hash as i32
     }
 
     /// Encode audio to WAV format
